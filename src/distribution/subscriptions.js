@@ -94,6 +94,52 @@ export class Subscriptions {
     return subscription.sites.filter((id) => this.registry.site(id).active);
   }
 
+  // Contiguous archived release index per site (guaranteed gap-free by state checks).
+  archivedThroughFor(site) {
+    let through = 0;
+    for (const location of this.state.released) {
+      const record = this.state.streams[location.device].records[location.sequence];
+      if (record.site === site && record.archived) {
+        through = Math.max(through, record.releaseIndex);
+      }
+    }
+    return through;
+  }
+
+  archiveBriefing(id) {
+    const subscription = this.find(id);
+    const sites = subscription.sites.map((site) => {
+      const archivedThrough = this.archivedThroughFor(site);
+      const segments = new Map();
+      for (const location of this.state.released) {
+        const record = this.state.streams[location.device].records[location.sequence];
+        if (record.site === site && record.archived) {
+          const segment = this.state.archiveSegments[record.archiveSegmentId];
+          if (!segments.has(segment.id)) {
+            segments.set(segment.id, {
+              segmentId: segment.id,
+              rootId: segment.rootId,
+              rootPath: this.state.archiveRoots[segment.rootId].path,
+              payloadDigest: segment.payloadDigest,
+            });
+          }
+        }
+      }
+      return {
+        site,
+        archivedThrough,
+        onlineFrom: archivedThrough + 1,
+        segments: [...segments.values()],
+      };
+    });
+    return {
+      subscription: subscription.id,
+      cursor: subscription.cursor,
+      sites,
+      archivedThrough: Math.max(0, ...sites.map((site) => site.archivedThrough)),
+    };
+  }
+
   onSiteDisabled(site, now) {
     const invalidated = [];
     for (const subscription of Object.values(this.state.subscriptions)) {
@@ -141,10 +187,34 @@ export class Subscriptions {
     }
     const sites = this.effectiveSites(subscription);
     const records = this.inbox.releasedAfter(subscription.cursor, sites, input.maximum);
-    if (!records.length) {
+    // Fully evicted records live only in the offline archive; they can never be
+    // materialized into a lease. Detect that boundary before selecting anything.
+    const nextEvicted = records.find((record) => record.envelope === undefined);
+    if (nextEvicted || !records.length) {
+      // Archived history behind the cursor is never reported as an empty or
+      // zero-row stream: the subscriber gets the verifiable offline range instead.
+      const archivedSites = sites
+        .map((site) => ({ site, archivedThrough: this.archivedThroughFor(site) }))
+        .filter((entry) => entry.archivedThrough > subscription.cursor);
+      if (archivedSites.length > 0) {
+        return {
+          status: 'archived-backlog',
+          id: subscription.id,
+          cursor: subscription.cursor,
+          archived: archivedSites,
+          briefing: this.archiveBriefing(subscription.id),
+        };
+      }
+      if (!records.length) {
+        return { status: 'empty', id: subscription.id, cursor: subscription.cursor };
+      }
+    }
+    // Only records still holding an online original can enter a new lease.
+    const onlineRecords = records.filter((record) => record.envelope !== undefined);
+    if (!onlineRecords.length) {
       return { status: 'empty', id: subscription.id, cursor: subscription.cursor };
     }
-    const items = records.map((record) => ({
+    const items = onlineRecords.map((record) => ({
       recordId: record.id,
       device: record.device,
       site: record.site,
@@ -177,8 +247,16 @@ export class Subscriptions {
       const record = this.inbox.record(item.device, item.sequence);
       requireCondition(record.digest === item.digest && record.status === 'released',
         'INTEGRITY_FAILURE', 'lease item no longer matches released telemetry');
+      // A record copied to the offline archive but not yet evicted still keeps
+      // its online original and remains deliverable; a fully evicted record can
+      // never belong to an active lease (the archive eligibility rules prevent it).
+      requireCondition(record.envelope !== undefined,
+        'INTEGRITY_FAILURE', 'lease item no longer matches online released telemetry');
       payload.push({
         ...item,
+        storage: record.archived
+          ? { location: 'archive-pending-eviction', online: true, segmentId: record.archiveSegmentId }
+          : { location: 'online', online: true },
         evidence: record.evidence,
         envelope: record.envelope,
       });
@@ -238,6 +316,26 @@ export class Subscriptions {
 
   leaseMetadata(lease) {
     const result = clone(lease);
+    // Explain where each claimed original now lives so historical receipts stay
+    // verifiable after the online copy has been reclaimed. A copied record that
+    // has not been evicted yet still holds its online original.
+    result.items = lease.items.map((item) => {
+      const record = this.state.streams[item.device]?.records[item.sequence];
+      if (!record?.archived) {
+        return { ...item, storage: { location: 'online', online: true } };
+      }
+      const online = record.envelope !== undefined;
+      return {
+        ...item,
+        storage: {
+          location: online ? 'archive-pending-eviction' : 'archive',
+          online,
+          rootId: record.archiveRootId,
+          segmentId: record.archiveSegmentId,
+          entryId: record.archiveEntryId,
+        },
+      };
+    });
     return result;
   }
 
@@ -252,25 +350,36 @@ export class Subscriptions {
     const subscription = this.find(id);
     const sites = subscription.active ? this.effectiveSites(subscription) : [];
     const counts = {};
+    const archivedCounts = {};
     for (const site of sites) {
       let cursor = subscription.cursor;
       let total = 0;
+      let archived = 0;
       while (true) {
         const page = this.inbox.releasedAfter(cursor, [site], MAX_RECORDS_PER_LEASE);
-        total += page.length;
+        for (const record of page) {
+          if (record.archived) {
+            archived++;
+          } else {
+            total++;
+          }
+        }
         if (page.length === 0) {
           break;
         }
         cursor = page.at(-1).releaseIndex;
       }
       counts[site] = total;
+      archivedCounts[site] = archived;
     }
     return {
       id: subscription.id,
       cursor: subscription.cursor,
       activeLease: subscription.activeLease,
       sites: counts,
+      archivedSites: archivedCounts,
       total: Object.values(counts).reduce((sum, value) => sum + value, 0),
+      archivedTotal: Object.values(archivedCounts).reduce((sum, value) => sum + value, 0),
     };
   }
 }

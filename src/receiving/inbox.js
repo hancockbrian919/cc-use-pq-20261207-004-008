@@ -215,7 +215,16 @@ export class Inbox {
 
   quarantine(id) {
     integer(id, 'attempt id', 1);
-    return clone(lookup(this.state.quarantine, id, 'quarantined envelope'));
+    const item = lookup(this.state.quarantine, id, 'quarantined envelope');
+    // After eviction the online original lives only in the offline archive; the
+    // plain online read must not silently return an evidence-less record.
+    requireCondition(item.envelope !== undefined, 'NOT_FOUND',
+      'quarantined original was moved to the offline archive; use quarantineEvidence', {
+        attemptId: id,
+        archiveRootId: item.archiveRootId,
+        archiveSegmentId: item.archiveSegmentId,
+      });
+    return clone(item);
   }
 
   status() {

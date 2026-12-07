@@ -1,29 +1,63 @@
 import { Store } from './storage/store.js';
+import { ArchiveStore } from './storage/archive-store.js';
 import { TrustRegistry } from './trust/registry.js';
 import { Inbox } from './receiving/inbox.js';
 import { Subscriptions } from './distribution/subscriptions.js';
+import { EvidenceArchive } from './archive/evidence.js';
 import { fields, instant, integer, identifier, requireCondition, clone } from './protocol/validation.js';
 
-function responsibilities(state) {
+function responsibilities(state, stores, hooks = null) {
   const registry = new TrustRegistry(state);
   const inbox = new Inbox(state, registry);
   const subscriptions = new Subscriptions(state, registry, inbox);
-  return { registry, inbox, subscriptions, state };
+  const archive = new EvidenceArchive(state, registry, inbox, subscriptions, stores, hooks);
+  return { registry, inbox, subscriptions, archive, state };
 }
 
 export class TelemetryLedger {
-  constructor(path, { clock = Date.now } = {}) {
+  constructor(path, { clock = Date.now, archiveRoots = {}, archiveHooks = null } = {}) {
     this.store = new Store(path);
     this.clock = clock;
+    // Test seam: hooks fire inside the archive transaction, between the durable
+    // copy/index phase and online eviction, to simulate obligations changing in
+    // that window. Production callers leave it unset.
+    this.archiveHooks = archiveHooks;
+    // Offline roots are process attachments. Roots recorded in the snapshot are
+    // reattached from their stored paths; tests or operators may pre-attach extra
+    // roots before the first registration.
+    this.archiveStores = new Map();
+    for (const [id, rootPath] of Object.entries(archiveRoots)) {
+      this.attachArchiveRoot(id, rootPath);
+    }
+  }
+
+  attachArchiveRoot(id, rootPath) {
+    identifier(id, 'archive root');
+    requireCondition(typeof rootPath === 'string' && rootPath.length > 0, 'INVALID_INPUT', 'archive root path required');
+    this.archiveStores.set(id, new ArchiveStore(rootPath));
+    return this;
+  }
+
+  // Roots persisted in the snapshot are attached lazily on first use so a
+  // missing offline volume does not block unrelated online operations.
+  storesFor(state) {
+    for (const [id, root] of Object.entries(state.archiveRoots)) {
+      if (!this.archiveStores.has(id)) {
+        this.archiveStores.set(id, new ArchiveStore(root.path));
+      }
+    }
+    return this.archiveStores;
   }
 
   change(action, input, operation) {
     const now = instant(this.clock);
-    return this.store.transaction(action, input, now, (state) => operation(responsibilities(state), now));
+    return this.store.transaction(action, input, now, (state) =>
+      operation(responsibilities(state, this.storesFor(state), this.archiveHooks), now));
   }
 
   query(operation) {
-    return operation(responsibilities(this.store.read()));
+    const state = this.store.read();
+    return operation(responsibilities(state, this.storesFor(state), this.archiveHooks));
   }
 
   registerSite(input) {
@@ -133,8 +167,79 @@ export class TelemetryLedger {
     return this.query(({ subscriptions }) => subscriptions.backlog(id));
   }
 
+  archiveBriefing(id) {
+    return this.query(({ subscriptions }) => subscriptions.archiveBriefing(id));
+  }
+
+  registerArchiveRoot(input) {
+    return this.change('register-archive-root', input, ({ archive }, now) => archive.registerRoot(input, now));
+  }
+
+  archiveRoots() {
+    return this.query(({ archive }) => archive.listRoots());
+  }
+
+  archivePlan(input = {}) {
+    fields(input, [], ['rootId', 'site', 'limit']);
+    return this.query(({ archive }) => archive.plan(input));
+  }
+
+  startArchiveJob(input) {
+    return this.change('start-archive-job', input, ({ archive }, now) => archive.startJob(input, now));
+  }
+
+  pumpArchiveJob(input) {
+    return this.change('pump-archive-job', input, ({ archive }, now) => archive.pump(input, now));
+  }
+
+  archiveJob(id) {
+    integer(id, 'job id', 1);
+    return this.query(({ archive }) => archive.jobStatus(id));
+  }
+
+  archiveJobs() {
+    return this.query(({ archive }) => archive.listJobs());
+  }
+
+  resolveQuarantine(input) {
+    return this.change('resolve-quarantine', input, ({ archive }, now) => archive.resolveQuarantine(input, now));
+  }
+
+  recordEvidence(device, sequence) {
+    return this.query(({ archive }) => archive.recordEvidence(device, sequence));
+  }
+
+  quarantineEvidence(id) {
+    integer(id, 'attemptId', 1);
+    return this.query(({ archive }) => archive.quarantineEvidence(id));
+  }
+
+  acknowledgeArchived(input) {
+    return this.change('acknowledge-archived', input, ({ archive }, now) => archive.acknowledgeArchived(input, now));
+  }
+
+  verifyArchiveSegment(input) {
+    fields(input, ['rootId', 'segmentId']);
+    return this.query(({ archive, state }) => {
+      const rootId = identifier(input.rootId, 'rootId');
+      const segmentId = identifier(input.segmentId, 'segmentId');
+      const root = state.archiveRoots[rootId];
+      requireCondition(root, 'NOT_FOUND', 'archive root not found');
+      requireCondition(state.archiveSegments[segmentId]?.rootId === rootId,
+        'NOT_FOUND', 'segment is not registered under this root');
+      const store = archive.storeFor(rootId);
+      const result = store.verifySegment(segmentId);
+      return {
+        ...result,
+        rootId,
+        rootPath: root.path,
+        registeredAt: state.archiveSegments[segmentId].createdAt,
+      };
+    });
+  }
+
   status() {
-    return this.query(({ inbox, registry, subscriptions, state }) => ({
+    return this.query(({ inbox, registry, subscriptions, archive, state }) => ({
       receiving: inbox.status(),
       sites: registry.listSites().map((site) => ({
         id: site.id,
@@ -148,6 +253,20 @@ export class TelemetryLedger {
         cursor: subscription.cursor,
         activeLease: subscription.activeLease,
       })),
+      archive: {
+        roots: Object.keys(state.archiveRoots),
+        segments: Object.keys(state.archiveSegments).length,
+        jobs: archive.listJobs().map((job) => ({
+          id: job.id,
+          status: job.status,
+          rootId: job.rootId,
+          copied: job.copied,
+          evicted: job.evicted,
+          pending: job.pending,
+        })),
+        archivedRecords: archive.countArchivedRecords(),
+        archivedQuarantine: archive.countArchivedQuarantine(),
+      },
       audit: {
         count: state.audit.length,
         head: state.audit.at(-1)?.hash ?? null,
